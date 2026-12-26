@@ -3,7 +3,7 @@ A small, compact local music player for Windows 11 and Fedora Linux, written in 
 
 Coded with Claudi (Claude Anthropic)
 
-![MyMusicPlayer GUI](docs/screenshot-gui.jpg)
+![MyMusicPlayer GUI](screenshot-gui.jpg)
 
 
 ## Third-party components
