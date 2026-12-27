@@ -19,7 +19,6 @@
  "Play": "Wiedergabe",
  "Title": "Titel",
  "Artist": "Interpret",
- "Duration": "Dauer",
  "File name": "Dateiname",
  "Reading tracks:": "Lese Titel ein:",
  "Search …": "Suchen …",
@@ -125,5 +124,12 @@
  "Playlist scroll step (rows):": "Scrollschritt in Playlisten (Zeilen):",
  "Volume step:": "Lautstärkeschritt:",
  "Tab padding": "Tab-Abstand",
- "Appearance": "Darstellung"
+ "Appearance": "Darstellung",
+ "Time": "Dauer",
+ "Alignment": "Ausrichtung",
+ "Left": "Links",
+ "Center": "Mittig",
+ "Right": "Rechts",
+ "Lock tabs": "Tabs fixieren",
+ "Default layout": "Standardlayout"
 }

@@ -4,7 +4,8 @@ if not exist build-env\Scripts\pyinstaller.exe (
   py -m venv build-env || goto failed
   build-env\Scripts\python -m pip install pyside6 mutagen pyinstaller || goto failed
 )
-build-env\Scripts\python -m PyInstaller -y --onedir --windowed --distpath out --exclude-module PySide6.QtQml --exclude-module PySide6.QtQuick --icon icon.ico --add-data "icon.png;." --add-data "lang;lang" --name MyMusicPlayer player.py || goto failed
+build-env\Scripts\python -c "import comtypes" 2>nul || build-env\Scripts\python -m pip install comtypes || goto failed
+build-env\Scripts\python -m PyInstaller -y --onedir --windowed --hidden-import droptarget --collect-submodules comtypes.server --distpath out --exclude-module PySide6.QtQml --exclude-module PySide6.QtQuick --icon icon.ico --add-data "icon.png;." --add-data "lang;lang" --name MyMusicPlayer player.py || goto failed
 rem remove unused Qt parts
 set Q=out\MyMusicPlayer\_internal\PySide6
 del /q %Q%\opengl32sw.dll %Q%\Qt6Quick*.dll %Q%\Qt6Qml*.dll %Q%\Qt6Pdf.dll %Q%\Qt6VirtualKeyboard.dll 2>nul

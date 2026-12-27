@@ -4,7 +4,7 @@
 import base64, re, time, itertools, json, zlib, os, random, subprocess, sys, traceback
 from pathlib import Path
 
-from PySide6.QtCore import QMimeData, Qt, QEvent, QFileInfo, QRect, QSize, QTimer, QUrl, QPointF, QPoint
+from PySide6.QtCore import QDir, QLockFile, QMimeData, Qt, QEvent, QFileInfo, QRect, QSize, QTimer, QUrl, QPointF, QPoint
 from PySide6.QtGui import QPalette, QDrag, QPainterPath, QColor, QDesktopServices, QIcon, QKeySequence, QPainter, QPen, QPixmap, QPolygonF
 from PySide6.QtMultimedia import QAudioOutput, QMediaPlayer
 from PySide6.QtWidgets import *
@@ -32,11 +32,23 @@ def read_history():
     except (OSError, ValueError, zlib.error): return []
 
 # Save the play history atomically.
+def save_bytes(target, content):
+    """Replace a file safely. Windows may lock it for a moment (virus scanner), so retry."""
+    tmp = target.with_name(f"{target.name}.{os.getpid()}.tmp")
+    try:
+        tmp.write_bytes(content)
+        for attempt in range(10):
+            try:
+                tmp.replace(target); return
+            except PermissionError:
+                time.sleep(0.05 * (attempt + 1))
+        target.write_bytes(content); tmp.unlink()
+    except OSError:
+        pass  # keep running; the next save tries again
+
 def write_history(songs):
     SETTINGS.mkdir(exist_ok=True)
-    tmp = SETTINGS / "history.tmp"
-    tmp.write_bytes(zlib.compress(json.dumps(songs).encode()))
-    tmp.replace(SETTINGS / "history.dat")
+    save_bytes(SETTINGS / "history.dat", zlib.compress(json.dumps(songs).encode()))
 
 # True if the file has a rating in its tags. The file is only read.
 def read_stars(path):
@@ -96,16 +108,17 @@ def read_json(path):
 # Write a settings file atomically.
 def write_json(name, data):
     SETTINGS.mkdir(exist_ok=True)
-    tmp = SETTINGS / (name + ".tmp")
-    tmp.write_text(json.dumps(data, ensure_ascii=False, indent=1), encoding="utf-8")
-    tmp.replace(SETTINGS / name)  # never leave a half-written file
+    save_bytes(SETTINGS / name, json.dumps(data, ensure_ascii=False, indent=1).encode("utf-8"))
 EXT = {".mp3", ".mp2", ".flac", ".wav", ".aiff", ".aif", ".aac", ".m4a", ".mp4", ".ogg", ".opus", ".wma", ".wv", ".mka"}
 TYPES = sorted(EXT - {".mp4"}) + [".m3u", ".m3u8"]  # .mp4 files are often videos
 
 COLS = {"title": ("Title", 120), "artist": ("Artist", 90),
-        "album": ("Album", 90), "length": ("Duration", 38), "file": ("File name", 120), "play": ("P", 26),
+        "album": ("Album", 90), "length": ("Time", 38), "file": ("File name", 120), "play": ("▸", 24),
         "artist_title": ("Artist - Title", 150), "title_artist": ("Title - Artist", 150)}
-DEFAULT_COLS = {"left": ["artist_title", "length"], "right": ["title", "length", "play"]}
+DEFAULT_COLS = {"left": ["artist_title", "length"], "right": ["artist_title", "length", "play"]}
+DEFAULT_FIXED = {"left": {"length": 50}, "right": {"length": 48, "play": 24}}
+DEFAULT_ALIGN = {"left": {"length": "right"}, "right": {"length": "right"}}
+ALIGN = {"left": Qt.AlignLeft, "center": Qt.AlignHCenter, "right": Qt.AlignRight}
 
 # Resolve a Windows shortcut (.lnk) to its target.
 def resolve(p):
@@ -116,7 +129,7 @@ def resolve(p):
 
 # Splitter that keeps the width ratio of both panes.
 class Split(QSplitter):
-    ratio = 181 / 466
+    ratio = 0.485
     # Adjust the layout after resizing.
     def resizeEvent(self, e):
         super().resizeEvent(e)
@@ -327,9 +340,9 @@ STATUS = [("state", "Status"), ("time", "Playing time"), ("title", "Title"), ("a
           ("total", "Total duration"), ("volume", "Volume")]
 ALL_HINT = "The library is empty. Add a music folder under Options → Settings."
 GOLD_HINT = "No rated songs yet. Rate songs in Explorer (Properties → Details) and add the folder under Options → Settings as a music folder."
-LAYOUT_OPTS = ("tab_padding", "status", "dark", "colors", "font", "play", "scale", "ext", "show_song", "history", "single")
+LAYOUT_OPTS = ("align", "lock_tabs", "tab_padding", "status", "dark", "colors", "font", "play", "scale", "ext", "show_song", "history", "single")
 TOKENS = [("%artist%", "Artist"), ("%title%", "Title"), ("%album%", "Album"),
-          ("%length%", "Duration"), ("%file%", "File name"),
+          ("%length%", "Time"), ("%file%", "File name"),
           ("%albumartist%", "Album artist"), ("%track%", "Track number"), ("%disc%", "Disc number"), ("%year%", "Year"), ("%genre%", "Genre"), ("%composer%", "Composer"), ("%bitrate%", "Bitrate"), ("%samplerate%", "Sample rate"), ("%channels%", "Channels"), ("%type%", "File type"), ("%size%", "Size"), ("%folder%", "Folder"), ("%path%", "Path"), ("%modified%", "Modified")]
 # The application logo.
 def app_pixmap():
@@ -362,7 +375,8 @@ QTabBar::tab { background: #f0f0f0; border: 1px solid #ddd; padding: 4px 10px; m
 QTabBar::tab:selected { background: #fff; border-bottom-color: #fff; }
 #seek::groove:horizontal { height: 7px; background: #e6e6e6; border: 1px solid #ccc; }
 #seek::sub-page:horizontal { background: #0078d7; }
-#seek::handle:horizontal { width: 0; }
+#seek { min-height: 22px; }
+#seek::handle:horizontal { width: 11px; margin: -6px 0; background: #0078d7; }
 """
 
 # Draw a toolbar icon.
@@ -456,7 +470,22 @@ class Seek(QSlider):
     mouseMoveEvent = mousePressEvent
 
 # Register (or unregister) the audio file types for the current user.
-def register_types(remove=False):
+DROP_CLSID = "{7D1B6A52-3C0E-4F2B-9A57-4E2C8B1F6D93}"  # same as in droptarget.py
+
+def start_drop_server(callback):
+    """Accept Explorer's DropTarget calls (exe on Windows only). None if not possible."""
+    if sys.platform != "win32" or not getattr(sys, "frozen", False):
+        return None
+    try:
+        import droptarget
+        return droptarget.serve(callback)
+    except Exception:
+        log = SETTINGS / "mymusicplayer.log"
+        SETTINGS.mkdir(exist_ok=True)
+        with log.open("a", encoding="utf-8") as f: f.write(traceback.format_exc())
+        return None
+
+def register_types(remove=False, drop_target=False):
     if sys.platform != "win32":
         mimes = ["audio/mpeg", "audio/mp2", "audio/flac", "audio/x-wav", "audio/x-aiff", "audio/aac", "audio/mp4", "audio/ogg", "audio/x-vorbis+ogg", "audio/x-opus+ogg", "audio/x-ms-wma",
                  "audio/x-wavpack", "audio/x-matroska", "audio/x-mpegurl"]
@@ -477,15 +506,25 @@ def register_types(remove=False):
         progid = "MyMusicPlayer" + ext
         if remove:
             drop(classes + ext + "\\OpenWithProgids", progid); drop(caps + "\\FileAssociations", ext)
-            for sub in ("\\shell\\open\\command", "\\shell\\open", "\\shell", "\\DefaultIcon", ""):
+            for sub in ("\\shell\\open\\DropTarget", "\\shell\\open\\command", "\\shell\\open", "\\shell", "\\DefaultIcon", ""):
                 try: winreg.DeleteKey(root, classes + progid + sub)
                 except OSError: pass
             continue
         put(classes + progid, "", ext[1:].upper() + " (MyMusicPlayer)")
         put(classes + progid + "\\DefaultIcon", "", str(BASE / "icons" / (ext[1:] + ".ico")))
         put(classes + progid + "\\shell\\open\\command", "", command)
+        put(classes + progid + "\\shell\\open", "MultiSelectModel", "Player")  # allow more than 15 files
         put(classes + ext + "\\OpenWithProgids", progid, "")
+        if drop_target:  # any number of files, see droptarget.py
+            put(classes + progid + "\\shell\\open\\DropTarget", "Clsid", DROP_CLSID)
         put(caps + "\\FileAssociations", ext, progid)
+    server = classes + "CLSID\\" + DROP_CLSID
+    if remove:
+        for key in (server + "\\LocalServer32", server):
+            try: winreg.DeleteKey(root, key)
+            except OSError: pass
+    elif drop_target:
+        put(server + "\\LocalServer32", "", f'"{sys.executable}"')
     if remove:
         drop("Software\\RegisteredApplications", "MyMusicPlayer")
     else:
@@ -723,6 +762,9 @@ class List(QTreeWidget):
 
     # Move rows to a new position.
     def move_items(self, items, row):
+        count = self.topLevelItemCount()
+        if items and row >= count - len(items) and self.indexOfTopLevelItem(items[0]) == count - len(items):
+            return  # just appended at the end: nothing to move (fast for thousands of songs)
         row -= sum(self.indexOfTopLevelItem(x) < row for x in items)
         for x in items: self.takeTopLevelItem(self.indexOfTopLevelItem(x))
         self.insertTopLevelItems(row, items)
@@ -760,11 +802,13 @@ class Main(QWidget):
         self.setWindowFlags(Qt.FramelessWindowHint | Qt.Window | Qt.WindowSystemMenuHint
                             | Qt.WindowMinimizeButtonHint)
         self.setWindowTitle(NAME)
-        self.resizing_cursor = False; self.resize(469, 676)
+        self.resizing_cursor = False; self.resize(515, 676)
         self.current = None; self.meta = {}; self.history = []; self.tool_icons = []; self.resume = None
         self.trail, self.step, self.walking = [], -1, False  # trail through the played songs
         self.cols = {k: list(v) for k, v in DEFAULT_COLS.items()}
-        self.opts = {"history": False, "font": 12, "scale": 100, "play": 16, "tab_padding": 7, "ext": False, "single": False, "dark": False, "status": ["state", "time"], "wheel_list": 3, "wheel_volume": 5, "colors": {}, "show_song": True, "open": "replace", "interval": 15}; self.keys = {}; self.actions_ = {}
+        self.opts = {"history": False, "font": 12, "scale": 100, "play": 16, "tab_padding": 7, "lock_tabs": False,
+                     "fixed": {k: dict(v) for k, v in DEFAULT_FIXED.items()},
+                     "align": {k: dict(v) for k, v in DEFAULT_ALIGN.items()}, "ext": False, "single": False, "dark": False, "status": ["state", "time"], "wheel_list": 3, "wheel_volume": 5, "colors": {}, "show_song": True, "open": "replace", "interval": 15}; self.keys = {}; self.actions_ = {}
         self.folders = []; self.library = {}; self.scan = None
         self.timer = QTimer(self); self.timer.timeout.connect(self.scan_step)
         self.audio = QAudioOutput(); self.player = QMediaPlayer(); self.player.setAudioOutput(self.audio)
@@ -811,7 +855,7 @@ class Main(QWidget):
         self.tabs = QTabWidget()
         bar = self.tabs.tabBar(); bar.setContextMenuPolicy(Qt.CustomContextMenu)
         bar.setAcceptDrops(True); bar.installEventFilter(self)
-        self.tabs.setMovable(True); bar.tabMoved.connect(lambda *_: QTimer.singleShot(0, self.save))
+        self.tabs.setMovable(True); self.tabs.setAttribute(Qt.WA_StyledBackground); bar.tabMoved.connect(lambda *_: QTimer.singleShot(0, self.save))
         self.tabs.currentChanged.connect(lambda _: QTimer.singleShot(0, self.update_status))
         bar.customContextMenuRequested.connect(self.tab_menu)
         self.tabs.tabBarDoubleClicked.connect(self.rename_tab)
@@ -841,7 +885,9 @@ class Main(QWidget):
         for w, width in ((menu, 30), (self.seek, 20), (left, 60), (self.tabs, 60), (self.status, 1)):
             w.setMinimumWidth(width)
         self.setMinimumSize(*MIN_SIZE)
-        self.path = None; self.fails = 0; self.note_until = 0; self.changed = False; self.opened = 0
+        self.path = None; self.fails = 0; self.incoming = []; self.drop_server = None
+        self.collect_timer = QTimer(self); self.collect_timer.setSingleShot(True)
+        self.collect_timer.timeout.connect(self.open_queued); self.note_until = 0; self.changed = False; self.opened = 0
         self.status.setContextMenuPolicy(Qt.CustomContextMenu)
         self.status.customContextMenuRequested.connect(self.status_menu)
         self.load(); self.menus(menu); self.restore_window(); self.update_status(); self.set_wheel()
@@ -1026,6 +1072,8 @@ class Main(QWidget):
         values["title_artist"] = f"{self.title_of(path)} - {artist}"
         for i, c in enumerate(view.cols):
             item.setText(i, self.expand(c[4:], path) if c.startswith("fmt:") else str(values[c]))
+            side = self.opts["align"].get(view.kind, {}).get(c, "left")
+            item.setTextAlignment(i, ALIGN[side] | Qt.AlignVCenter)
         view.viewport().update()
 
     # Add one row to a list.
@@ -1153,6 +1201,12 @@ class Main(QWidget):
             if here != "play": entry(tr("Edit column …"), ("edit", here))
             if len(cols) > 1: entry(tr("Delete column"), ("remove", here))
             entry(tr("Lock width"), ("fix", here), here in fixed)
+            if here != "play":
+                sub = m.addMenu(tr("Alignment"))
+                current = self.opts["align"].get(kind, {}).get(here, "left")
+                for side, text in (("left", "Left"), ("center", "Center"), ("right", "Right")):
+                    a = sub.addAction(tr(text)); a.setData(("align", (here, side)))
+                    a.setCheckable(True); a.setChecked(side == current)
         m.addSeparator(); entry(tr("Restore defaults"), ("std", ""))
         chosen = m.exec(where)
         data = picked[0] if picked else chosen.data() if chosen else None
@@ -1163,7 +1217,8 @@ class Main(QWidget):
         def drop(table, key):
             if key in table and len(table) > 1: table.remove(key)
         if action == "std":
-            self.cols[kind] = list(DEFAULT_COLS[kind]); fixed.clear(); self.opts.get("widths", {}).pop(kind, None)
+            self.cols[kind] = list(DEFAULT_COLS[kind]); fixed.clear(); fixed.update(DEFAULT_FIXED[kind])
+            self.opts["align"][kind] = dict(DEFAULT_ALIGN[kind]); self.opts.get("widths", {}).pop(kind, None)
         elif action == "toggle":
             if value in cols: drop(cols, value)
             else: insert(value)
@@ -1172,6 +1227,8 @@ class Main(QWidget):
         elif action == "delete":
             recent.remove(value)
             for side in self.cols.values(): drop(side, "fmt:" + value)
+        elif action == "align":
+            self.opts["align"].setdefault(kind, {})[value[0]] = value[1]
         elif action == "fix":
             if value in fixed: del fixed[value]
             else: fixed[value] = source.columnWidth(source.cols.index(value))
@@ -1247,7 +1304,7 @@ class Main(QWidget):
         THEME.update(DARK if self.opts["dark"] else LIGHT)
         THEME.update(self.opts["colors"].get("dark" if self.opts["dark"] else "light", {}))
         themed = re.sub(r"#[0-9a-fA-F]{3,6}\b", lambda m: THEME.get(IN_STYLE.get(m.group(0).lower()), m.group(0)), STYLE)
-        themed += ("\nQDialog, QMessageBox, QTabBar { background: %(window)s; }"
+        themed += ("\nQDialog, QMessageBox { background: %(window)s; } QTabWidget, QTabBar { background: %(base)s; }"
                    " QPushButton, QListWidget { background: %(base)s; border: 1px solid %(border)s; padding: 3px 8px; }" % THEME)
         palette = QPalette()
         for role, key in (("Window", "window"), ("Base", "base"), ("AlternateBase", "stripe"), ("Text", "text"),
@@ -1266,6 +1323,7 @@ class Main(QWidget):
         style = style.replace("padding: 4px 10px; min-width: 32px; }",
                               f"padding: {pad // 3}px {pad}px; min-width: 0; }}")
         QApplication.instance().setStyleSheet(style)
+        self.tabs.setMovable(not self.opts["lock_tabs"])
 
     # Dialog for all theme colors.
     def color_dialog(self):
@@ -1768,9 +1826,15 @@ class Main(QWidget):
         if pos.y() <= bar.height(): self.tab_menu(bar.mapFrom(self.tabs, pos))
 
     # Context menu of a tab.
+    def lock_tabs(self, on):
+        """Keep the tabs where they are: no moving by mouse."""
+        self.opts["lock_tabs"] = on; self.tabs.setMovable(not on); self.save()
+
     def tab_menu(self, pos):
         i = self.tabs.tabBar().tabAt(pos); m = QMenu(self)
         m.addAction(tr("New playlist …")).triggered.connect(lambda: self.create_tab())
+        lock = m.addAction(tr("Lock tabs")); lock.setCheckable(True); lock.setChecked(self.opts["lock_tabs"])
+        lock.toggled.connect(lambda on: self.lock_tabs(on))
         if i >= 0:
             m.addAction(tr("Rename …")).triggered.connect(lambda: self.rename_tab(i))
             m.addAction(tr("Delete")).triggered.connect(lambda: self.delete_tab(i))
@@ -1859,7 +1923,7 @@ class Main(QWidget):
     # Set up the file associations.
     def associate(self, remove):
         try:
-            register_types(remove)
+            register_types(remove, self.drop_server is not None)
         except (OSError, subprocess.SubprocessError) as e:
             QMessageBox.warning(self, NAME, str(e)); return
         if sys.platform == "win32" and not remove:
@@ -1873,6 +1937,7 @@ class Main(QWidget):
         layouts = read_json(SETTINGS / "layouts.json")
         m.clear()
         m.addAction(tr("Save layout …")).triggered.connect(lambda: self.save_layout())
+        m.addAction(tr("Default layout")).triggered.connect(lambda: self.default_layout())
         if layouts:
             m.addSeparator()
             load = m.addMenu(tr("Load layout"))
@@ -1936,6 +2001,16 @@ class Main(QWidget):
         List.wheel_rows, Volume.wheel_step = self.opts["wheel_list"], self.opts["wheel_volume"]
 
     # Start the automatic rescan timer.
+    def default_layout(self):
+        """Columns, widths, window size and split as on the first start."""
+        self.cols = {k: list(v) for k, v in DEFAULT_COLS.items()}
+        self.opts["fixed"] = {k: dict(v) for k, v in DEFAULT_FIXED.items()}
+        self.opts["align"] = {k: dict(v) for k, v in DEFAULT_ALIGN.items()}
+        self.opts["widths"] = {}
+        self.showNormal(); self.resize(515, 676); self.split.ratio = Split.ratio
+        left = round(self.split.width() * Split.ratio); self.split.setSizes([left, self.split.width() - left])
+        self.refresh_all(); self.rebuild(); self.save()
+
     def set_interval(self):
         self.rescan.stop()
         if self.opts["interval"]: self.rescan.start(self.opts["interval"] * 60000)
@@ -2171,6 +2246,17 @@ class Main(QWidget):
         self.title_label.setText(text); self.setWindowTitle(text)
 
     # Handle files opened from the file manager.
+    def queue_open(self, paths):
+        """Collect files arriving one by one and add them in one go."""
+        self.incoming += paths
+        self.collect_timer.start(600)
+
+    def open_queued(self):
+        if not self.isEnabled():  # still adding the previous batch
+            return self.collect_timer.start(600)
+        paths, self.incoming = self.incoming, []
+        self.open_external(paths)
+
     def open_external(self, paths):
         self.showMaximized() if self.isMaximized() else self.showNormal()
         self.raise_(); self.activateWindow()
@@ -2178,7 +2264,7 @@ class Main(QWidget):
         if not files:
             if paths: self.note(tr("Skipped:") + " " + ", ".join(Path(x).name for x in paths))
             return
-        burst, self.opened = time.monotonic() - self.opened < 1.5, time.monotonic()
+        burst, self.opened = time.monotonic() - self.opened < 3, time.monotonic()
         if self.opts["open"] == "play":
             if burst: return
             self.mark(""); self.current = None; self.path = files[0]
@@ -2192,6 +2278,7 @@ class Main(QWidget):
                 view.clear()
         have = {i.data(0, Qt.UserRole) for i in self.items(view)}
         self.add([f for f in files if f not in have], view); self.save()
+        self.opened = time.monotonic()
         if not burst:  # the clicked song always plays at once
             item = next((i for i in self.items(view) if i.data(0, Qt.UserRole) == files[0]), None)
             if item: self.tabs.setCurrentWidget(view); self.start(item)
@@ -2272,6 +2359,11 @@ class Main(QWidget):
         for key in self.cols["left"] + self.cols["right"]:
             if key.startswith("fmt:"): COLS[key] = (key[4:], 150)
         self.check_cols()
+        if not self.opts.get("layout_v2"):  # switch a saved old default to the new one, once
+            if self.cols["right"] == ["title", "length", "play"]: self.cols["right"][0] = "artist_title"
+            for kind, widths in DEFAULT_FIXED.items():
+                for column, width in widths.items(): self.opts["fixed"].setdefault(kind, {}).setdefault(column, width)
+            self.opts["layout_v2"] = True
         self.apply_columns(self.albums, "left")
         self.split.ratio = read_json(SETTINGS / "window.json").get("ratio", Split.ratio)
         modes = pl.get("modes", []); self.added_times = pl.get("added", [])
@@ -2334,19 +2426,38 @@ if __name__ == "__main__":
         ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID("MyMusicPlayer")
     app = QApplication(sys.argv); app.setDesktopFileName("mymusicplayer"); app.setStyle("Fusion")
     pal = app.style().standardPalette(); app.setPalette(pal); app.setWindowIcon(QIcon(app_pixmap()))
-    files = [os.path.abspath(a) for a in sys.argv[1:]]
+    embedding = any(a.lower() in ("-embedding", "/embedding") for a in sys.argv[1:])  # started by Explorer via COM
+    files = [os.path.abspath(a) for a in sys.argv[1:] if a.lower() not in ("-embedding", "/embedding")]
     key = "mymusicplayer-" + str(abs(zlib.crc32(str(Path.home()).encode())))
-    other = QLocalSocket(); other.connectToServer(key)
-    if other.waitForConnected(500):  # already running: hand over the files and exit
-        other.write(json.dumps(files).encode()); other.waitForBytesWritten(1000)
-        other.disconnectFromServer(); sys.exit(0)
+    # Explorer starts one process per selected file: exactly one of them becomes the player
+    lock = QLockFile(os.path.join(QDir.tempPath(), key + ".lock"))
+    def hand_over(paths):
+        for _ in range(100):
+            other = QLocalSocket(); other.connectToServer(key)
+            if other.waitForConnected(200):
+                other.write(json.dumps(paths).encode()); other.waitForBytesWritten(5000)
+                other.disconnectFromServer(); return
+            time.sleep(0.1)
+    if not lock.tryLock(100):  # already running or starting: hand over the files and exit
+        if embedding:  # wait for Explorer's call, then pass it on
+            relay = start_drop_server(lambda paths: (hand_over(paths), app.quit()))
+            if relay:
+                QTimer.singleShot(20000, app.quit); app.exec()
+        else:
+            hand_over(files)
+        sys.exit(0)
     QLocalServer.removeServer(key); server = QLocalServer(); server.listen(key)
     w = Main(); w.show()
+    w.drop_server = start_drop_server(lambda paths: w.queue_open(paths))
     def receive():
-        c = server.nextPendingConnection()
-        if c.bytesAvailable() or c.waitForReadyRead(1000):
-            try: w.open_external(json.loads(bytes(c.readAll())))
+        while server.hasPendingConnections():
+            c = server.nextPendingConnection()
+            data = b""
+            while c.bytesAvailable() or c.waitForReadyRead(1000):  # large lists arrive in pieces
+                data += bytes(c.readAll())
+            try: w.queue_open(json.loads(data))
             except ValueError: pass
     server.newConnection.connect(receive)
+    QTimer.singleShot(0, receive)  # files that arrived while the window was being built
     if files: QTimer.singleShot(300, lambda: w.open_external(files))  # once the window is running
     sys.exit(app.exec())
